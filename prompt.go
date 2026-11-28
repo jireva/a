@@ -1,6 +1,6 @@
 package main
 
-import "strings"
+import "slices"
 
 // Prompt text adapted and modified from OpenAI Codex commit
 // 4eb4a65407d98cebc4c83bf13be440b9fbc78a7c.
@@ -57,37 +57,25 @@ Preserve exact names, paths, instructions, and values when they matter.
 Distinguish facts from assumptions. Do not continue the task, call tools,
 or address the user. Return only the checkpoint.`
 
-func agentInstructions(ultra, subagent bool) string {
-	if subagent {
-		return subagentPrompt
+// requestMessages adds invocation instructions without changing the saved history.
+func (c *conversation) requestMessages(history []message) []message {
+	var instructions string
+	switch {
+	case c.subagent:
+		instructions = subagentPrompt
+	case c.ultra:
+		instructions = ultraPrompt
+	default:
+		return history
 	}
-	if ultra {
-		return ultraPrompt
-	}
-	return ""
-}
 
-func agentPrompt(prompt string, ultra, subagent bool) string {
-	instructions := agentInstructions(ultra, subagent)
-	if instructions == "" {
-		return prompt
-	}
-	return "<system>\n" + instructions + "\n</system>\n\n" + prompt
-}
-
-func hasAgentInstructions(messages []message, instructions string) bool {
-	block := "<system>\n" + instructions + "\n</system>"
-	for _, message := range messages {
-		if message.Role != "user" {
+	for i, m := range history {
+		if m.Role != "user" {
 			continue
 		}
-		if !message.Summary && strings.HasPrefix(message.Content, block+"\n\n") {
-			return true
-		}
-		beforeCheckpoint, _, found := strings.Cut(message.Content, "\n\nCheckpoint:\n")
-		if message.Summary && found && strings.HasSuffix(beforeCheckpoint, "\nStanding harness instructions:\n"+block) {
-			return true
-		}
+		request := slices.Clone(history)
+		request[i].Content = "<system>\n" + instructions + "\n</system>\n\n" + m.Content
+		return request
 	}
-	return false
+	return history
 }

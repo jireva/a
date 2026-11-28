@@ -19,7 +19,7 @@ type noticeWriter struct {
 
 func (w *noticeWriter) Write(p []byte) (int, error) {
 	n, err := w.Buffer.Write(p)
-	if bytes.Contains(p, []byte(".live:")) {
+	if bytes.Contains(p, []byte(".tools:")) {
 		w.notices <- struct{}{}
 	}
 	return n, err
@@ -27,11 +27,13 @@ func (w *noticeWriter) Write(p []byte) (int, error) {
 
 func openConversation(t *testing.T, c *conversation) {
 	t.Helper()
-	if err := c.openTranscript(); err != nil {
+	root, err := openTranscriptRoot(c.path)
+	if err != nil {
 		t.Fatal(err)
 	}
+	c.transcript, c.transcriptName = root, filepath.Base(c.path)
 	t.Cleanup(func() {
-		if err := c.closeLive(); err != nil {
+		if err := c.close(); err != nil {
 			t.Error(err)
 		}
 	})
@@ -109,14 +111,14 @@ func TestRunToolsUsesCompletionOrder(t *testing.T) {
 	path := filepath.Join(dir, "chat")
 	c := conversation{path: path}
 	openConversation(t, &c)
-	// Recording the fast result creates chat.live and releases the slow command.
+	// Recording the fast result creates chat.tools and releases the slow command.
 	calls := []toolCall{
 		{
 			ID:   "slow",
 			Type: "function",
 			Function: toolFunction{
 				Name:      "shell",
-				Arguments: `{"command":"while [ ! -e chat.live ]; do :; done\nprintf slow\n"}`,
+				Arguments: `{"command":"while [ ! -e chat.tools ]; do :; done\nprintf slow\n"}`,
 			},
 		},
 		{
@@ -141,17 +143,17 @@ func TestRunToolsUsesCompletionOrder(t *testing.T) {
 		t.Fatalf("result contents = %#v", results)
 	}
 
-	wantDisplay := "$ printf fast\n  " + path + ".live:2\n\n" +
-		"$ while [ ! -e chat.live ]; do :; done\n  printf slow\n  " + path + ".live:7\n\n"
+	wantDisplay := "$ printf fast\n  " + path + ".tools:2\n\n" +
+		"$ while [ ! -e chat.tools ]; do :; done\n  printf slow\n  " + path + ".tools:7\n\n"
 	if display.String() != wantDisplay {
 		t.Fatalf("display = %q, want %q", display.String(), wantDisplay)
 	}
-	data, err := os.ReadFile(path + ".live")
+	data, err := os.ReadFile(path + ".tools")
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantLive := "$ printf fast\nfast\nexit status: 0\n\n" +
-		"$ while [ ! -e chat.live ]; do :; done\n  printf slow\nslow\nexit status: 0\n\n"
+		"$ while [ ! -e chat.tools ]; do :; done\n  printf slow\nslow\nexit status: 0\n\n"
 	if string(data) != wantLive {
 		t.Fatalf("live transcript = %q, want %q", data, wantLive)
 	}
@@ -193,12 +195,12 @@ func TestRunToolsReportsWaitBeforeReturn(t *testing.T) {
 		t.Fatal("wait status was not written before the command completed")
 	}
 
-	wantDisplay := "… Waiting on 1 command\n  " + path + ".live:2\n\n" +
-		"… Wait returned\n  " + path + ".live:5\n\n"
+	wantDisplay := "… Waiting on 1 command\n  " + path + ".tools:2\n\n" +
+		"… Wait returned\n  " + path + ".tools:5\n\n"
 	if display.String() != wantDisplay {
 		t.Fatalf("display = %q, want %q", display.String(), wantDisplay)
 	}
-	data, err := os.ReadFile(path + ".live")
+	data, err := os.ReadFile(path + ".tools")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +255,7 @@ func TestHostShellApproval(t *testing.T) {
 	}
 }
 
-func TestRejectedToolLiveRecord(t *testing.T) {
+func TestRejectedToolLogRecord(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "chat")
 	c := conversation{path: path}
 	openConversation(t, &c)
@@ -270,11 +272,11 @@ func TestRejectedToolLiveRecord(t *testing.T) {
 	if err := c.recordRejected(call, "invalid shell arguments", &display); err != nil {
 		t.Fatal(err)
 	}
-	wantDisplay := "# rejected tool call\n  " + path + ".live:2\n\n"
+	wantDisplay := "# rejected tool call\n  " + path + ".tools:2\n\n"
 	if display.String() != wantDisplay {
 		t.Fatalf("display = %q, want %q", display.String(), wantDisplay)
 	}
-	data, err := os.ReadFile(path + ".live")
+	data, err := os.ReadFile(path + ".tools")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,6 +285,24 @@ func TestRejectedToolLiveRecord(t *testing.T) {
 		"\nerror: invalid shell arguments\n\n"
 	if string(data) != wantLive {
 		t.Fatalf("live transcript = %q, want %q", data, wantLive)
+	}
+}
+
+func TestToolLogPersists(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat")
+	for _, wantLine := range []int{2, 5} {
+		c := conversation{path: path}
+		openConversation(t, &c)
+		line, err := c.appendToolLog("$ printf result\n", "result")
+		if err != nil || line != wantLine {
+			t.Fatalf("append tool log = line %d, %v; want line %d", line, err, wantLine)
+		}
+		if err := c.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data, err := os.ReadFile(path + ".tools"); err != nil || string(data) != strings.Repeat("$ printf result\nresult\n\n", 2) {
+		t.Fatalf("tool log after reopening and appending = %q, %v", data, err)
 	}
 }
 

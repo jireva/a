@@ -4,16 +4,25 @@
 
 ## Save and continue
 
-Without `-t`, transcripts are saved under `./.a/transcripts/`. To choose a file
-or continue an existing conversation:
+By default, transcripts are saved under `./.a/transcripts/`. Use `-t FILE` to
+create or continue a named transcript:
 
 ```sh
 a -m MODEL -t notes.a explain this project
 a -m MODEL -t notes.a which part should I read first?
 ```
 
-Replace `MODEL` with your model ID. After each successful turn, stderr shows
-the final assistant message's address as `<absolute path>:<line>`.
+Use `-f FILE` to continue from an existing transcript without changing it.
+The continuation goes to a new, automatically named transcript. Use `-f` or
+`-t`, not both.
+
+```sh
+a -m MODEL -f notes.a what should I try next?
+```
+
+Replace `MODEL` with your model ID. After each successful turn, stderr reports
+the output transcript's path and the final reply's line number as
+`<absolute path>:<line>`.
 
 ## File format
 

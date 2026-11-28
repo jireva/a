@@ -384,17 +384,44 @@ func resolveTranscriptPath(name string) (string, error) {
 	return filepath.Join(resolvedParent, filepath.Base(abs)), nil
 }
 
-func (c *conversation) openTranscript() error {
-	if c.transcript != nil {
-		return nil
-	}
-	root, err := os.OpenRoot(filepath.Dir(c.path))
+func openTranscriptRoot(path string) (*os.Root, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("open transcript directory: %w", err)
+		return nil, fmt.Errorf("open transcript directory: %w", err)
 	}
+	return root, nil
+}
+
+func (c *conversation) openNextTranscript() (string, *os.Root, error) {
+	if c.nextTranscript == nil {
+		return "", nil, errors.New("no transcript allocator")
+	}
+	for {
+		name, err := c.nextTranscript()
+		if err != nil {
+			return "", nil, err
+		}
+		path, err := resolveTranscriptPath(name)
+		if err != nil {
+			return "", nil, err
+		}
+		if path == c.path {
+			continue
+		}
+		root, err := openTranscriptRoot(path)
+		return path, root, err
+	}
+}
+
+func (c *conversation) switchTranscript(path string, root *os.Root) error {
+	err := c.closeTranscript()
+	c.name = path
+	c.path = path
 	c.transcript = root
-	c.transcriptName = filepath.Base(c.path)
-	return nil
+	c.transcriptName = filepath.Base(path)
+	c.fork = false
+	c.compacted = false
+	return err
 }
 
 func replaceTranscript(root *os.Root, name, path string, messages []message) (int, error) {

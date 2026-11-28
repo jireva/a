@@ -51,9 +51,9 @@ type conversation struct {
 	hostInput      *bufio.Reader
 	transcript     *os.Root
 	transcriptName string
+	fork           bool
 	compacted      bool
-	live           bool
-	liveLine       int
+	toolLogLine    int
 	assistantLine  int
 	status         io.Writer
 	nextTranscript func() (string, error)
@@ -68,11 +68,6 @@ func (c *conversation) turn(prompt string, out, reasoningOut io.Writer) (string,
 	if err := c.load(); err != nil {
 		return "", err
 	}
-	instructions := agentInstructions(c.ultra, c.subagent)
-	if instructions != "" && !hasAgentInstructions(c.messages, instructions) {
-		prompt = agentPrompt(prompt, c.ultra, c.subagent)
-	}
-
 	history := append([]message(nil), c.messages...)
 	boundary := len(history)
 	history = append(history, message{Role: "user", Content: prompt})
@@ -86,7 +81,8 @@ func (c *conversation) turn(prompt string, out, reasoningOut io.Writer) (string,
 	var emitted strings.Builder
 	forceCompaction := c.compacted
 	for {
-		body, err := encodeRequest(c.model, c.effort, history, definitions)
+		request := c.requestMessages(history)
+		body, err := encodeRequest(c.model, c.effort, request, definitions)
 		if err != nil {
 			return "", err
 		}
@@ -95,10 +91,21 @@ func (c *conversation) turn(prompt string, out, reasoningOut io.Writer) (string,
 			if err != nil {
 				return "", fmt.Errorf("compact transcript: %w", err)
 			}
+			request = c.requestMessages(history)
 			forceCompaction = false
+		} else if c.fork {
+			// Initial compaction can fork directly from the source. Otherwise,
+			// switch before the turn can write to the tool log.
+			path, root, err := c.openNextTranscript()
+			if err != nil {
+				return "", err
+			}
+			if err := c.switchTranscript(path, root); err != nil {
+				return "", err
+			}
 		}
 
-		completion, err := streamCompletion(c.server, c.model, c.effort, history, definitions, out, reasoningOut, c.status)
+		completion, err := streamCompletion(c.server, c.model, c.effort, request, definitions, out, reasoningOut, c.status)
 		if err != nil {
 			return "", err
 		}
@@ -178,13 +185,13 @@ func (c *conversation) compact(history []message, boundary int, definitions []to
 
 	summary := message{
 		Role:    "user",
-		Content: summaryBlock(c.path, result.Message.Content, agentInstructions(c.ultra, c.subagent)),
+		Content: summaryBlock(c.path, result.Message.Content),
 		Summary: true,
 	}
 	next := make([]message, 1, 1+len(history)-boundary)
 	next[0] = summary
 	next = append(next, history[boundary:]...)
-	body, err := encodeRequest(c.model, c.effort, next, definitions)
+	body, err := encodeRequest(c.model, c.effort, c.requestMessages(next), definitions)
 	if err != nil {
 		return nil, err
 	}
@@ -192,23 +199,9 @@ func (c *conversation) compact(history []message, boundary int, definitions []to
 		return nil, errors.New("checkpoint does not reduce the request below the context limit")
 	}
 
-	if c.nextTranscript == nil {
-		return nil, errors.New("no transcript allocator")
-	}
-	path := c.path
-	for path == c.path {
-		name, err := c.nextTranscript()
-		if err != nil {
-			return nil, err
-		}
-		path, err = resolveTranscriptPath(name)
-		if err != nil {
-			return nil, err
-		}
-	}
-	root, err := os.OpenRoot(filepath.Dir(path))
+	path, root, err := c.openNextTranscript()
 	if err != nil {
-		return nil, fmt.Errorf("open transcript directory: %w", err)
+		return nil, err
 	}
 	newName := filepath.Base(path)
 	if _, err := replaceTranscript(root, newName, path, []message{summary}); err != nil {
@@ -216,11 +209,11 @@ func (c *conversation) compact(history []message, boundary int, definitions []to
 		return nil, err
 	}
 
-	old := history[:boundary]
-	if history[boundary].Role != "user" {
-		old = history
-	}
-	if !c.compacted {
+	if !c.compacted && !c.fork {
+		old := history[:boundary]
+		if history[boundary].Role != "user" {
+			old = history
+		}
 		closed := append([]message(nil), old...)
 		closed = append(closed, message{Compaction: true})
 		if _, err := replaceTranscript(c.transcript, c.transcriptName, c.path, closed); err != nil {
@@ -230,13 +223,8 @@ func (c *conversation) compact(history []message, boundary int, definitions []to
 		}
 	}
 
-	closeErr := c.closeTranscript()
-	c.name = path
-	c.path = path
+	closeErr := c.switchTranscript(path, root)
 	c.messages = []message{summary}
-	c.transcript = root
-	c.transcriptName = newName
-	c.compacted = false
 	if _, err := fmt.Fprintf(status, "… Continuing in transcript\n  %s\n\n", path); err != nil {
 		return nil, fmt.Errorf("write compaction status: %w", err)
 	}
@@ -246,20 +234,10 @@ func (c *conversation) compact(history []message, boundary int, definitions []to
 	return next, nil
 }
 
-func summaryBlock(path, checkpoint, instructions string) string {
-	var summary strings.Builder
-	summary.WriteString("You are continuing a session whose earlier conversation was compacted into the checkpoint below.\n\n")
-	summary.WriteString("The full transcript before compaction is:\n")
-	summary.WriteString(path)
-	summary.WriteString("\n\nRead that transcript if more detail is needed.\n")
-	if instructions != "" {
-		summary.WriteString("\nStanding harness instructions:\n<system>\n")
-		summary.WriteString(instructions)
-		summary.WriteString("\n</system>\n")
-	}
-	summary.WriteString("\nCheckpoint:\n")
-	summary.WriteString(checkpoint)
-	return summary.String()
+func summaryBlock(path, checkpoint string) string {
+	return "You are continuing a session whose earlier conversation was compacted into the checkpoint below.\n\n" +
+		"The full transcript before compaction is:\n" + path +
+		"\n\nRead that transcript if more detail is needed.\n\nCheckpoint:\n" + checkpoint
 }
 
 func (c *conversation) load() error {
@@ -270,14 +248,22 @@ func (c *conversation) load() error {
 	if err != nil {
 		return err
 	}
-	c.path = path
-	if err := c.openTranscript(); err != nil {
+	root, err := openTranscriptRoot(path)
+	if err != nil {
 		return err
 	}
+	c.path = path
+	name := filepath.Base(path)
 
-	data, err := c.transcript.ReadFile(c.transcriptName)
+	if c.fork {
+		// Only a writable transcript owns its tool log.
+		defer root.Close()
+	} else {
+		c.transcript, c.transcriptName = root, name
+	}
+	data, err := root.ReadFile(name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !c.fork && errors.Is(err, os.ErrNotExist) {
 			c.loaded = true
 			return nil
 		}

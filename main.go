@@ -29,6 +29,7 @@ type app struct {
 	subagent      bool
 	mounts        []sandboxMount
 	transcriptDir string
+	forkFrom      string
 	conversation  *conversation
 }
 
@@ -58,7 +59,7 @@ func (a *app) run(args []string) (code int) {
 		if a.conversation == nil {
 			return
 		}
-		if err := a.conversation.closeLive(); err != nil {
+		if err := a.conversation.close(); err != nil {
 			fmt.Fprintf(a.stderr, "… %v\n", err)
 			code = 1
 		}
@@ -74,6 +75,7 @@ func (a *app) run(args []string) (code int) {
 	server := flags.String("u", a.server, "use chat server base `URL`")
 	model := flags.String("m", a.model, "request model `MODEL`")
 	transcript := flags.String("t", "", "create or continue transcript `FILE`")
+	fork := flags.String("f", "", "continue from transcript `FILE` in a new file")
 	effort := flags.String("e", "", "set reasoning effort to `EFFORT`")
 	noTools := flags.Bool("n", false, "disable shell tools")
 	ultra := flags.Bool("U", false, "delegate work proactively to subagents")
@@ -97,9 +99,27 @@ func (a *app) run(args []string) (code int) {
 		}
 		return 2
 	}
+	var forkSet, transcriptSet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "f":
+			forkSet = true
+		case "t":
+			transcriptSet = true
+		}
+	})
+	if forkSet && transcriptSet {
+		fmt.Fprintln(a.stderr, "… -f and -t cannot be used together")
+		return 2
+	}
+	if forkSet && *fork == "" {
+		fmt.Fprintln(a.stderr, "… -f requires a transcript file")
+		return 2
+	}
 	a.server = *server
 	a.model = *model
 	a.effort = *effort
+	a.forkFrom = *fork
 	a.noTools = *noTools
 	a.ultra = *ultra
 	a.subagent = *subagent
@@ -238,8 +258,10 @@ func (a *app) turn(c *conversation, prompt string) (string, error) {
 }
 
 func (a *app) newConversation(name string, hostInput *bufio.Reader) (*conversation, error) {
-	auto := name == ""
-	if auto {
+	fork := a.forkFrom != ""
+	if fork {
+		name = a.forkFrom
+	} else if name == "" {
 		var err error
 		name, err = a.nextTranscript()
 		if err != nil {
@@ -248,6 +270,7 @@ func (a *app) newConversation(name string, hostInput *bufio.Reader) (*conversati
 	}
 	c := &conversation{
 		name:           name,
+		fork:           fork,
 		server:         a.server,
 		model:          a.model,
 		effort:         a.effort,
@@ -274,10 +297,17 @@ func (a *app) nextTranscript() (string, error) {
 	for {
 		name := filepath.Join(dir, strconv.FormatInt(a.started, 10))
 		a.started++
-		if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(name); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect transcript %q: %w", name, err)
+		}
+		// A retained tool log also reserves its transcript name.
+		logPath := name + toolLogSuffix
+		if _, err := os.Lstat(logPath); errors.Is(err, os.ErrNotExist) {
 			return name, nil
 		} else if err != nil {
-			return "", fmt.Errorf("inspect transcript %q: %w", name, err)
+			return "", fmt.Errorf("inspect tool log %q: %w", logPath, err)
 		}
 	}
 }

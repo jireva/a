@@ -14,6 +14,8 @@ import (
 	"testing"
 )
 
+const testUltraPrefix = "<system>\n" + ultraPrompt + "\n</system>\n\n"
+
 func TestPipedAndArgumentPrompt(t *testing.T) {
 	var requests [][]message
 	server := chatServer(t, func(messages []message) string {
@@ -54,25 +56,32 @@ func TestPipedAndArgumentPrompt(t *testing.T) {
 
 func TestPipedNoOpDoesNotInspectTranscript(t *testing.T) {
 	dir := t.TempDir()
-	t.Chdir(dir)
 	bad := filepath.Join(dir, "bad")
 	if err := os.WriteFile(bad, []byte("not a transcript"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	var stdout, stderr bytes.Buffer
-	a := app{
-		stdin:   strings.NewReader(""),
-		stdout:  &stdout,
-		stderr:  &stderr,
-		started: 123,
-		server:  "http://unused.invalid",
-		model:   "test-model",
-	}
-	if code := a.run([]string{"-t", bad}); code != 0 {
-		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
-	}
-	if stdout.Len() != 0 || stderr.Len() != 0 {
-		t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+	for _, flag := range []string{"-t", "-f"} {
+		t.Run(flag, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			a := app{
+				stdin:         strings.NewReader(""),
+				stdout:        &stdout,
+				stderr:        &stderr,
+				started:       123,
+				server:        "http://unused.invalid",
+				model:         "test-model",
+				transcriptDir: filepath.Join(dir, flag, "transcripts"),
+			}
+			if code := a.run([]string{flag, bad}); code != 0 {
+				t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+			}
+			if stdout.Len() != 0 || stderr.Len() != 0 {
+				t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+			}
+			if _, err := os.Stat(a.transcriptDir); !os.IsNotExist(err) {
+				t.Fatalf("no-op created a transcript directory: %v", err)
+			}
+		})
 	}
 }
 
@@ -184,6 +193,22 @@ func TestREPL(t *testing.T) {
 }
 
 func TestFailedStreamIsNotCommittedOrAnnounced(t *testing.T) {
+	t.Run("new", func(t *testing.T) { testFailedStream(t, nil) })
+	t.Run("fork", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "source")
+		data := []byte("user:\nold\n.\nassistant:\nreply\n.\n")
+		if err := os.WriteFile(path, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		testFailedStream(t, []string{"-f", path})
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("failed turn changed source to %q, %v", got, err)
+		}
+	})
+}
+
+func testFailedStream(t *testing.T, args []string) {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\"}}]}\n\n")
 	}))
@@ -193,7 +218,7 @@ func TestFailedStreamIsNotCommittedOrAnnounced(t *testing.T) {
 	t.Chdir(dir)
 	var stdout, stderr bytes.Buffer
 	a := testApp(server, strings.NewReader("prompt"), &stdout, &stderr)
-	if code := a.run(nil); code != 1 {
+	if code := a.run(args); code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
 	if stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), "~ think\n\n… ") || !strings.Contains(stderr.String(), "before [DONE]") {
@@ -260,18 +285,18 @@ func TestToolTurn(t *testing.T) {
 		t.Fatalf("stdout = %q", stdout.String())
 	}
 	wantStderr := "~ plan\n\n\n\n$ printf tool-output > \"$SHARED/result\"; cat \"$SHARED/result\"\n  " + path +
-		".live:2\n\n~ finish\n\n  " + path + ":15\n\n"
+		".tools:2\n\n~ finish\n\n  " + path + ":15\n\n"
 	if stderr.String() != wantStderr {
 		t.Fatalf("stderr = %q, want %q", stderr.String(), wantStderr)
 	}
 	wantTerminal := "~ plan\n\nLet me check.\n\n" +
-		"$ printf tool-output > \"$SHARED/result\"; cat \"$SHARED/result\"\n  " + path + ".live:2\n\n" +
+		"$ printf tool-output > \"$SHARED/result\"; cat \"$SHARED/result\"\n  " + path + ".tools:2\n\n" +
 		"~ finish\n\nDone.\n  " + path + ":15\n\n"
 	if terminal.String() != wantTerminal {
 		t.Fatalf("terminal = %q, want %q", terminal.String(), wantTerminal)
 	}
-	if _, err := os.Stat(path + ".live"); !os.IsNotExist(err) {
-		t.Fatalf("live transcript remains after exit: %v", err)
+	if _, err := os.Stat(path + ".tools"); err != nil {
+		t.Fatalf("tool log after exit: %v", err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -287,6 +312,12 @@ func TestToolTurn(t *testing.T) {
 }
 
 func TestCompactionRotatesTranscript(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testCompactionRotatesTranscript(t, "-t", false) })
+	t.Run("ultra", func(t *testing.T) { testCompactionRotatesTranscript(t, "-t", true) })
+	t.Run("fork", func(t *testing.T) { testCompactionRotatesTranscript(t, "-f", false) })
+}
+
+func testCompactionRotatesTranscript(t *testing.T, flag string, ultra bool) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	oldPath := filepath.Join(dir, "chat")
@@ -301,9 +332,20 @@ func TestCompactionRotatesTranscript(t *testing.T) {
 	if err := os.WriteFile(oldPath, oldData, 0644); err != nil {
 		t.Fatal(err)
 	}
+	const oldLog = "$ printf earlier\nearlier\nexit status: 0\n\n"
+	if err := os.WriteFile(oldPath+".tools", []byte(oldLog), 0600); err != nil {
+		t.Fatal(err)
+	}
 	wantSummary := "You are continuing a session whose earlier conversation was compacted into the checkpoint below.\n\n" +
 		"The full transcript before compaction is:\n" + oldPath +
 		"\n\nRead that transcript if more detail is needed.\n\nCheckpoint:\ncheckpoint"
+	args := []string{"-e", "high", flag, oldPath}
+	wantWireSummary := wantSummary
+	if ultra {
+		args = append(args, "-U")
+		wantWireSummary = testUltraPrefix + wantSummary
+	}
+	args = append(args, "next")
 
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,7 +359,8 @@ func TestCompactionRotatesTranscript(t *testing.T) {
 			if len(request.Tools) != 0 || request.ParallelToolCalls {
 				t.Errorf("compaction request advertises tools")
 			}
-			if len(request.Messages) != 3 || request.Messages[0].Content != original[0].Content || request.Messages[1].Content != "old answer" || request.Messages[2].Content != compactionPrompt {
+			want := []message{original[0], original[1], {Role: "user", Content: compactionPrompt}}
+			if !reflect.DeepEqual(request.Messages, want) {
 				t.Errorf("compaction request does not contain exactly the old history and prompt")
 			}
 			writeStopCompletion(w, "checkpoint")
@@ -325,7 +368,8 @@ func TestCompactionRotatesTranscript(t *testing.T) {
 			if len(request.Tools) == 0 || !request.ParallelToolCalls {
 				t.Errorf("continuation request omits tools")
 			}
-			if len(request.Messages) != 2 || request.Messages[0].Content != wantSummary || request.Messages[1].Content != "next" {
+			want := []message{{Role: "user", Content: wantWireSummary}, {Role: "user", Content: "next"}}
+			if !reflect.DeepEqual(request.Messages, want) {
 				t.Errorf("continuation request does not contain the summary and exact pending prompt")
 			}
 			writeStopCompletion(w, "answer")
@@ -339,20 +383,27 @@ func TestCompactionRotatesTranscript(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	a := testApp(server, strings.NewReader(""), &stdout, &stderr)
 	a.stdinTerminal = true
-	if code := a.run([]string{"-e", "high", "-t", oldPath, "next"}); code != 0 {
+	if code := a.run(args); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
 	}
 	if requests != 2 {
 		t.Fatalf("requests = %d, want 2", requests)
 	}
 
-	closed, err := os.ReadFile(oldPath)
+	gotOld, err := os.ReadFile(oldPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantClosed := append(append([]byte(nil), oldData...), []byte("compaction:\n")...)
-	if !bytes.Equal(closed, wantClosed) {
-		t.Fatal("old transcript was not closed with a bare compaction sentinel")
+	wantOld := oldData
+	if flag == "-t" {
+		wantOld = append(wantOld, "compaction:\n"...)
+	}
+	if !bytes.Equal(gotOld, wantOld) {
+		t.Fatalf("unexpected source transcript after compaction with %s", flag)
+	}
+
+	if log, err := os.ReadFile(oldPath + ".tools"); err != nil || string(log) != oldLog {
+		t.Fatalf("source tool log after compaction with %s = %q, %v", flag, log, err)
 	}
 
 	newPath := filepath.Join(dir, ".a", "transcripts", "123")
@@ -512,6 +563,12 @@ func TestIneffectiveCompactionDoesNotRotate(t *testing.T) {
 }
 
 func TestCompactedTranscriptBranches(t *testing.T) {
+	for _, flag := range []string{"-t", "-f"} {
+		t.Run(flag, func(t *testing.T) { testCompactedTranscriptBranches(t, flag) })
+	}
+}
+
+func testCompactedTranscriptBranches(t *testing.T, flag string) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	oldPath := filepath.Join(dir, "chat")
@@ -545,7 +602,7 @@ func TestCompactedTranscriptBranches(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	a := testApp(server, strings.NewReader(""), &stdout, &stderr)
 	a.stdinTerminal = true
-	if code := a.run([]string{"-t", oldPath, "branch"}); code != 0 {
+	if code := a.run([]string{flag, oldPath, "branch"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
 	}
 	if requests != 2 {

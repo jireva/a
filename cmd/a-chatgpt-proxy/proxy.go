@@ -575,6 +575,7 @@ type responseEvent struct {
 	Code         json.RawMessage `json:"code"`
 	Message      string          `json:"message"`
 	Param        json.RawMessage `json:"param"`
+	Error        json.RawMessage `json:"error"`
 	Response     struct {
 		Status            string          `json:"status"`
 		Error             json.RawMessage `json:"error"`
@@ -722,6 +723,9 @@ func (s *responseStream) consume(data []byte) (bool, error) {
 		return true, nil
 
 	case "error":
+		if event.Message == "" {
+			return true, s.writeMissingErrorMessage(event)
+		}
 		errorJSON, err := eventError(event)
 		if err != nil {
 			return false, err
@@ -899,10 +903,27 @@ func withUsageLink(raw json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-func eventError(event responseEvent) (json.RawMessage, error) {
-	if event.Message == "" {
-		return nil, errors.New("upstream error event has no message")
+func (s *responseStream) writeMissingErrorMessage(event responseEvent) error {
+	const message = "upstream error event has no message"
+	var nested struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
 	}
+	_ = json.Unmarshal(event.Error, &nested)
+	code := nested.Code
+	if code == "" {
+		_ = json.Unmarshal(event.Code, &code)
+	}
+	messageField := "none"
+	if nested.Message != "" {
+		messageField = "error.message"
+	}
+	s.failure = fmt.Errorf("%s: model=%q code=%q message_field=%s has_error=%t",
+		message, s.model, code, messageField, len(event.Error) != 0)
+	return s.out.writeError("upstream_stream_error", message)
+}
+
+func eventError(event responseEvent) (json.RawMessage, error) {
 	type rawError struct {
 		Code    json.RawMessage `json:"code,omitempty"`
 		Message string          `json:"message"`

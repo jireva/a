@@ -65,6 +65,7 @@ showing the input in a block; reads and EOF-only closes do not.
 Linked worktrees whose Git metadata is outside the workspace are unsupported;
 ordinary clones work. `host_shell` requires terminal input. Calls from one
 model response run concurrently, with output and status returned in completion
-order. Tool activity is summarized on stderr; full details and output are kept
-temporarily in `<transcript>.live`. `-n` disables all tools.
+order. Tool summaries on stderr link into `<transcript>.tools`, created on
+first use. The log is kept on exit and compaction, and appended to when
+continuing the same transcript. `-n` disables all tools.
 

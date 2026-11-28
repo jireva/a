@@ -47,7 +47,7 @@ then the prompt arguments.
 ## Command-line reference
 
 ```text
-a [-U] [-s] [-l] [-n] [-r path] [-rw path] [-~ home-path] [-t transcript] [-u server] [-m model] [-e effort] [prompt ...]
+a [-U] [-s] [-l] [-n] [-r path] [-rw path] [-~ home-path] [-t FILE | -f FILE] [-u server] [-m model] [-e effort] [prompt ...]
 ```
 
 | Flag | Meaning |
@@ -57,6 +57,7 @@ a [-U] [-s] [-l] [-n] [-r path] [-rw path] [-~ home-path] [-t transcript] [-u se
 | `-l` | List model IDs and exit |
 | `-n` | Disable all tools |
 | `-t FILE` | Create or continue a transcript |
+| `-f FILE` | Continue from an existing transcript in a new file, leaving the source unchanged |
 | `-e EFFORT` | Send this value as `reasoning_effort`, for example `-e high` |
 | `-r PATH` | Grant read-only access to an existing host path; repeatable |
 | `-rw PATH` | Grant read-write access to an existing host path; repeatable |

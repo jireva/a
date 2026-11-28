@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"syscall"
 )
+
+const toolLogSuffix = ".tools"
 
 type toolDefinition struct {
 	name        string
@@ -175,7 +179,7 @@ func (c *conversation) runTools(calls []toolCall, finishReason string, display i
 			if outcome.approval == "" {
 				err = c.recordRejected(outcome.call, outcome.rejected, display)
 			} else {
-				_, err = c.appendLive(outcome.approval+"\n", "")
+				_, err = c.appendToolLog(outcome.approval+"\n", "")
 			}
 			if err != nil && firstErr == nil {
 				firstErr = err
@@ -284,7 +288,7 @@ func (c *conversation) readApproval(display io.Writer, name string) (string, err
 
 func (c *conversation) recordCommand(outcome toolOutcome, display io.Writer) error {
 	header := ""
-	liveHeader := outcome.approval
+	logHeader := outcome.approval
 	switch outcome.call.Function.Name {
 	case shellTool.name:
 		header = blockHeader("$ ", outcome.command)
@@ -298,16 +302,16 @@ func (c *conversation) recordCommand(outcome toolOutcome, display io.Writer) err
 		header = "… Wait returned"
 	}
 	if header != "" {
-		liveHeader = header
+		logHeader = header
 	}
-	if !strings.HasSuffix(liveHeader, "\n") {
-		liveHeader += "\n"
+	if !strings.HasSuffix(logHeader, "\n") {
+		logHeader += "\n"
 	}
-	line, err := c.appendLive(liveHeader, outcome.content)
+	line, err := c.appendToolLog(logHeader, outcome.content)
 	if err != nil {
 		return err
 	}
-	return writeLiveLink(display, header, c.path+".live", line)
+	return writeToolLink(display, header, c.path+toolLogSuffix, line)
 }
 
 func (c *conversation) recordWaitStart(ids []string, display io.Writer) error {
@@ -316,11 +320,11 @@ func (c *conversation) recordWaitStart(ids []string, display io.Writer) error {
 		noun = "command"
 	}
 	header := fmt.Sprintf("… Waiting on %d %s", len(ids), noun)
-	line, err := c.appendLive(header+"\n", strings.Join(ids, "\n"))
+	line, err := c.appendToolLog(header+"\n", strings.Join(ids, "\n"))
 	if err != nil {
 		return err
 	}
-	return writeLiveLink(display, header, c.path+".live", line)
+	return writeToolLink(display, header, c.path+toolLogSuffix, line)
 }
 
 func shellWriteHeader(input string, closeInput bool) string {
@@ -344,33 +348,33 @@ func (c *conversation) recordRejected(call toolCall, reason string, display io.W
 	if err != nil {
 		return fmt.Errorf("encode rejected tool call: %w", err)
 	}
-	line, err := c.appendLive("# rejected tool call\n", string(raw)+"\nerror: "+reason)
+	line, err := c.appendToolLog("# rejected tool call\n", string(raw)+"\nerror: "+reason)
 	if err != nil {
 		return err
 	}
-	return writeLiveLink(display, "# rejected tool call", c.path+".live", line)
+	return writeToolLink(display, "# rejected tool call", c.path+toolLogSuffix, line)
 }
 
-func (c *conversation) appendLive(header, body string) (int, error) {
-	name := c.transcriptName + ".live"
-	path := c.path + ".live"
-	flags := os.O_WRONLY | os.O_APPEND
-	if !c.live {
-		if err := c.transcript.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 0, fmt.Errorf("remove stale live transcript %q: %w", path, err)
-		}
-		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	}
-	f, err := c.transcript.OpenFile(name, flags, 0666)
+func (c *conversation) appendToolLog(header, body string) (int, error) {
+	path := c.path + toolLogSuffix
+	f, err := c.openToolLog()
 	if err != nil {
-		return 0, fmt.Errorf("open live transcript %q: %w", path, err)
-	}
-	c.live = true
-	if c.liveLine == 0 {
-		c.liveLine = 1
+		return 0, fmt.Errorf("open tool log %q: %w", path, err)
 	}
 
-	line := c.liveLine + strings.Count(header, "\n")
+	line := c.toolLogLine
+	if line == 0 {
+		// On resume, start numbering after the existing records.
+		data, err := io.ReadAll(f)
+		if err != nil {
+			f.Close()
+			return 0, fmt.Errorf("read tool log %q: %w", path, err)
+		}
+		line = 1 + bytes.Count(data, []byte{'\n'})
+		if len(data) != 0 && data[len(data)-1] != '\n' {
+			header = "\n" + header
+		}
+	}
 	record := header + body
 	if !strings.HasSuffix(record, "\n") {
 		record += "\n"
@@ -379,16 +383,44 @@ func (c *conversation) appendLive(header, body string) (int, error) {
 	_, writeErr := io.WriteString(f, record)
 	closeErr := f.Close()
 	if writeErr != nil {
-		return 0, fmt.Errorf("write live transcript %q: %w", path, writeErr)
+		return 0, fmt.Errorf("write tool log %q: %w", path, writeErr)
 	}
 	if closeErr != nil {
-		return 0, fmt.Errorf("close live transcript %q: %w", path, closeErr)
+		return 0, fmt.Errorf("close tool log %q: %w", path, closeErr)
 	}
-	c.liveLine += strings.Count(record, "\n")
-	return line, nil
+	c.toolLogLine = line + strings.Count(record, "\n")
+	return line + strings.Count(header, "\n"), nil
 }
 
-func (c *conversation) closeLive() error {
+func (c *conversation) openToolLog() (*os.File, error) {
+	name := c.transcriptName + toolLogSuffix
+	flags := os.O_RDWR | os.O_APPEND | syscall.O_NONBLOCK
+	info, err := c.transcript.Lstat(name)
+	switch {
+	case errors.Is(err, os.ErrNotExist) && c.toolLogLine == 0:
+		return c.transcript.OpenFile(name, flags|os.O_CREATE|os.O_EXCL, 0600)
+	case err != nil:
+		return nil, err
+	case !info.Mode().IsRegular():
+		return nil, errors.New("not a regular file")
+	}
+	// Refuse to append to a different file if the path changes during open.
+	f, err := c.transcript.OpenFile(name, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err == nil && (!os.SameFile(info, opened) || opened.Sys().(*syscall.Stat_t).Nlink != 1) {
+		err = errors.New("tool log changed during open or has multiple links")
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (c *conversation) close() error {
 	c.commands.shutdown()
 	return c.closeTranscript()
 }
@@ -397,21 +429,16 @@ func (c *conversation) closeTranscript() error {
 	if c.transcript == nil {
 		return nil
 	}
-	c.live = false
-	c.liveLine = 0
-	removeErr := c.transcript.Remove(c.transcriptName + ".live")
+	c.toolLogLine = 0
 	closeErr := c.transcript.Close()
 	c.transcript = nil
-	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-		return fmt.Errorf("remove live transcript: %w", removeErr)
-	}
 	if closeErr != nil {
 		return fmt.Errorf("close transcript directory: %w", closeErr)
 	}
 	return nil
 }
 
-func writeLiveLink(w io.Writer, header, path string, line int) error {
+func writeToolLink(w io.Writer, header, path string, line int) error {
 	if header != "" {
 		if _, err := io.WriteString(w, header); err != nil {
 			return fmt.Errorf("write tool call: %w", err)
