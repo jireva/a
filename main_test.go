@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testUltraPrefix = "<system>\n" + ultraPrompt + "\n</system>\n\n"
@@ -190,6 +191,24 @@ func TestREPL(t *testing.T) {
 	if stderr.String() != wantStderr {
 		t.Fatalf("stderr = %q, want %q", stderr.String(), wantStderr)
 	}
+}
+
+func TestNotifyAfterReply(t *testing.T) {
+	t.Chdir(t.TempDir())
+	server := chatServer(t, func([]message) string { return "answer" })
+	var stderr bytes.Buffer
+	a := testApp(server, strings.NewReader("prompt"), io.Discard, &stderr)
+	if code := a.run([]string{"-notify", `test -s .a/transcripts/123 && : > notified`}); code != 0 {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat("notified"); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("notification did not run after the reply was saved")
 }
 
 func TestFailedStreamIsNotCommittedOrAnnounced(t *testing.T) {

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -24,6 +26,7 @@ type app struct {
 	server        string
 	model         string
 	effort        string
+	notify        string
 	noTools       bool
 	ultra         bool
 	subagent      bool
@@ -77,6 +80,7 @@ func (a *app) run(args []string) (code int) {
 	transcript := flags.String("t", "", "create or continue transcript `FILE`")
 	fork := flags.String("f", "", "continue from transcript `FILE` in a new file")
 	effort := flags.String("e", "", "set reasoning effort to `EFFORT`")
+	notify := flags.String("notify", "", "run shell `COMMAND` in the background after each successful reply")
 	noTools := flags.Bool("n", false, "disable shell tools")
 	ultra := flags.Bool("U", false, "delegate work proactively to subagents")
 	subagent := flags.Bool("s", false, "run as a subagent")
@@ -119,6 +123,7 @@ func (a *app) run(args []string) (code int) {
 	a.server = *server
 	a.model = *model
 	a.effort = *effort
+	a.notify = *notify
 	a.forkFrom = *fork
 	a.noTools = *noTools
 	a.ultra = *ultra
@@ -253,6 +258,14 @@ func (a *app) turn(c *conversation, prompt string) (string, error) {
 	}
 	if _, err := fmt.Fprintf(a.stderr, "  %s:%d\n\n", c.path, c.assistantLine); err != nil {
 		return "", fmt.Errorf("write assistant address: %w", err)
+	}
+	if a.notify != "" && !a.subagent {
+		cmd := exec.Command("/bin/sh", "-c", a.notify)
+		// A one-shot invocation can close its terminal as soon as it exits.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if cmd.Start() == nil {
+			go cmd.Wait()
+		}
 	}
 	return response, nil
 }

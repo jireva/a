@@ -47,7 +47,7 @@ then the prompt arguments.
 ## Command-line reference
 
 ```text
-a [-U] [-s] [-l] [-n] [-r path] [-rw path] [-~ home-path] [-t FILE | -f FILE] [-u server] [-m model] [-e effort] [prompt ...]
+a [-U] [-s] [-l] [-n] [-r path] [-rw path] [-~ home-path] [-t FILE | -f FILE] [-u server] [-m model] [-e effort] [-notify COMMAND] [prompt ...]
 ```
 
 | Flag | Meaning |
@@ -59,6 +59,7 @@ a [-U] [-s] [-l] [-n] [-r path] [-rw path] [-~ home-path] [-t FILE | -f FILE] [-
 | `-t FILE` | Create or continue a transcript |
 | `-f FILE` | Continue from an existing transcript in a new file, leaving the source unchanged |
 | `-e EFFORT` | Send this value as `reasoning_effort`, for example `-e high` |
+| `-notify COMMAND` | Run a shell command in the background after each successful reply (not in subagent mode) |
 | `-r PATH` | Grant read-only access to an existing host path; repeatable |
 | `-rw PATH` | Grant read-write access to an existing host path; repeatable |
 | `-~ PATH` | Expose a host-home path read-write in the sandbox home; repeatable |
@@ -73,6 +74,25 @@ See [Tools and security](tools-and-security.md) for permissions and
 Assistant responses stream unchanged to stdout. Reasoning, when supplied by
 the server, streams to stderr, with `~ ` at the start of each block. Tool
 activity and transcript addresses also go to stderr.
+
+`-notify` runs `/bin/sh -c` after the transcript address is printed, in both
+interactive and one-shot runs. The command runs outside the tool sandbox, with
+stdin, stdout, and stderr connected to `/dev/null`. Errors are ignored.
+
+To ring the bell in a regular terminal:
+
+```sh
+term=$(tty) && a -notify "printf '\007' > '$term'"
+```
+
+This gets the terminal device before launching `a`, since the background hook
+has no controlling terminal. The terminal's settings determine what the bell does.
+
+To bring Acme forward on macOS when its bundle ID is `org.plan9port.acme`:
+
+```sh
+win a -notify '/usr/bin/open -b org.plan9port.acme'
+```
 
 `a` appends `/v1/chat/completions` to the server URL and sends the full current
 conversation. `-l` fetches `/v1/models` and prints each `data[].id` on its own
